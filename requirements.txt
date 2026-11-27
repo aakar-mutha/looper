@@ -1,5 +1,6 @@
 torch>=2.6.0
-transformers>=5.21.0
+# The wrapper mirrors the native transformers LFM3 code; 5.24.1 is the version it is tested against.
+transformers==5.24.1
 tokenizers>=0.23.1,<0.24.0
 safetensors>=0.8.0
 huggingface_hub>=1.31.0

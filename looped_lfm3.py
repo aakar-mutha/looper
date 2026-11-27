@@ -1,11 +1,15 @@
 """Inkling-style looped transformer wrapper for LiquidAI/LFM3-VL-2B (and Lfm3ForCausalLM).
 
+Targets the native `transformers` LFM3 implementation (`transformers.models.lfm3`), not the checkpoint's
+`trust_remote_code` files: those have no attention output gate and silently drop the checkpoint's
+`self_attn.gate_proj` weights.
+
 Splits the 24-layer LFM3 language backbone along its exact [F, C, S, C] x 3 periodic boundary:
   - Prelude: layers 0..5 (run once)
   - Core:    layers 6..17 (run `num_passes` times with shared base weights)
   - Coda:    layers 18..23 (run once)
 
-On passes p >= 1, each core layer:
+Every pass starts from the prelude output. On passes p >= 1, each core layer:
   1. Reads a synthesized cross-pass message from pass p-1's checkpoints (layers 9, 13, 17) via
      a learned FP32 query (`CrossPassReader`).
   2. Mixes that message into its operator and FFN norm inputs via zero-initialized rank-64
@@ -22,7 +26,6 @@ import copy
 import json
 import math
 import os
-import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -33,6 +36,11 @@ import torch.nn.functional as F
 from safetensors.torch import load_file as load_safetensors, save_file as save_safetensors
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 from transformers.cache_utils import Cache, DynamicCache
+from transformers.masking_utils import (
+    create_causal_mask,
+    create_recurrent_attention_mask,
+    create_sliding_window_causal_mask,
+)
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
 
@@ -111,10 +119,16 @@ class PassAwareLoRALinear(nn.Module):
         self.lora_B = nn.ParameterList()
         for _ in range(num_extra_passes):
             a = nn.Parameter(torch.empty(rank, base.in_features, dtype=torch.float32, device=device))
-            nn.init.kaiming_uniform_(a, a=math.sqrt(5))
             b = nn.Parameter(torch.zeros(base.out_features, rank, dtype=torch.float32, device=device))
             self.lora_A.append(a)
             self.lora_B.append(b)
+        self.reset_loop_parameters()
+
+    @torch.no_grad()
+    def reset_loop_parameters(self) -> None:
+        for a, b in zip(self.lora_A, self.lora_B):
+            nn.init.kaiming_uniform_(a, a=math.sqrt(5))
+            b.zero_()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = self.base(x)
@@ -132,8 +146,13 @@ class CrossPassReader(nn.Module):
         super().__init__()
         self.norm = RMSNormFP32(hidden_size, eps=eps).to(device=device)
         self.query = nn.Parameter(torch.empty(hidden_size, dtype=torch.float32, device=device))
-        nn.init.normal_(self.query, mean=0.0, std=0.02)
         self.scale = hidden_size**-0.5
+        self.reset_loop_parameters()
+
+    @torch.no_grad()
+    def reset_loop_parameters(self) -> None:
+        self.norm.weight.fill_(1.0)
+        self.query.normal_(0.0, 0.02)
 
     def forward(self, checkpoints: torch.Tensor) -> torch.Tensor:
         # checkpoints: [B, T, K, D]
@@ -161,10 +180,17 @@ class CrossPassController(nn.Module):
         self.forget_weight = nn.Linear(rank, hidden_size, bias=False, dtype=torch.float32, device=device)
         self.gain_weight = nn.Linear(rank, hidden_size, bias=False, dtype=torch.float32, device=device)
 
-        nn.init.normal_(self.down_x.weight, mean=0.0, std=0.02)
-        nn.init.normal_(self.down_m.weight, mean=0.0, std=0.02)
-        nn.init.zeros_(self.forget_weight.weight)
-        nn.init.zeros_(self.gain_weight.weight)
+        self.reset_loop_parameters()
+
+    @torch.no_grad()
+    def reset_loop_parameters(self) -> None:
+        """Zero-init of forget/gain makes the controller an exact identity at step 0."""
+        self.x_norm.weight.fill_(1.0)
+        self.m_norm.weight.fill_(1.0)
+        self.down_x.weight.normal_(0.0, 0.02)
+        self.down_m.weight.normal_(0.0, 0.02)
+        self.forget_weight.weight.zero_()
+        self.gain_weight.weight.zero_()
 
     def forward(self, x: torch.Tensor, msg: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         x_f = x.float()
@@ -197,12 +223,9 @@ def _set_layer_pass_and_slot(decoder_layer: nn.Module, pass_idx: int, cache_slot
     for mod in decoder_layer.modules():
         if isinstance(mod, PassAwareLoRALinear):
             mod.active_pass = pass_idx
-    if getattr(decoder_layer, "is_attention_layer", False):
-        orig_idx = decoder_layer.self_attn.layer_idx
-        decoder_layer.self_attn.layer_idx = cache_slot_idx
-    else:
-        orig_idx = decoder_layer.conv.layer_idx
-        decoder_layer.conv.layer_idx = cache_slot_idx
+    operator = decoder_layer.self_attn if decoder_layer.is_attention_layer else decoder_layer.conv
+    orig_idx = operator.layer_idx
+    operator.layer_idx = cache_slot_idx
     return orig_idx
 
 
@@ -211,20 +234,22 @@ def _restore_layer_pass_and_slot(decoder_layer: nn.Module, orig_idx: int) -> Non
 
 
 def _build_extra_cache_config(text_config: Any, loop_config: LoopedLfm3Config) -> Any:
-    """Builds a valid config describing the extra cache slots appended for passes p >= 1."""
+    """Builds a config describing the extra cache slots appended for passes p >= 1."""
     extra_layer_types = list(text_config.layer_types[loop_config.core_start : loop_config.core_end]) * (
         loop_config.num_passes - 1
     )
     extra_cfg = copy.deepcopy(text_config)
     extra_cfg.layer_types = extra_layer_types
     extra_cfg.num_hidden_layers = len(extra_layer_types)
-    if hasattr(extra_cfg, "validate_architecture"):
-        extra_cfg.validate_architecture()
     return extra_cfg
 
 
+# Keyword arguments that HF wrappers may forward but that the decoder layers must not receive.
+_DROP_KWARGS = ("output_attentions", "output_hidden_states", "return_dict", "seq_idx")
+
+
 class LoopedLfm3Wrapper(nn.Module):
-    """Drop-in replacement for `Lfm3Model` adding Inkling-style cross-pass looping."""
+    """Drop-in replacement for the native `transformers` `Lfm3Model`, adding cross-pass looping over the core."""
 
     supports_gradient_checkpointing = True
 
@@ -237,16 +262,11 @@ class LoopedLfm3Wrapper(nn.Module):
 
         self.active_num_passes = loop_config.num_passes
         self.gradient_checkpointing = bool(getattr(lm, "gradient_checkpointing", False))
-        self._lfm3_mod_name = lm.__class__.__module__
-        self._no_split_modules = getattr(lm, "_no_split_modules", ["Lfm3DecoderLayer"])
-        self._supports_attention_backend = getattr(lm, "_supports_attention_backend", True)
 
         core_len = loop_config.core_end - loop_config.core_start
         num_extra_passes = loop_config.num_passes - 1
 
-        # Determine weight device/norm_eps from the existing LM layers
-        sample_param = next(lm.parameters())
-        device = sample_param.device
+        device = next(lm.parameters()).device
         eps = getattr(self.config, "norm_eps", 1e-5)
         hidden_size = self.config.hidden_size
 
@@ -259,29 +279,23 @@ class LoopedLfm3Wrapper(nn.Module):
                 targets=loop_config.lora_targets,
             )
 
-        self.readers = nn.ModuleList(
-            [CrossPassReader(hidden_size, eps=eps, device=device) for _ in range(core_len)]
-        )
+        self.readers = nn.ModuleList([CrossPassReader(hidden_size, eps=eps, device=device) for _ in range(core_len)])
         self.op_ctrls = nn.ModuleList(
-            [
-                CrossPassController(hidden_size, rank=loop_config.controller_rank, eps=eps, device=device)
-                for _ in range(core_len)
-            ]
+            [CrossPassController(hidden_size, rank=loop_config.controller_rank, eps=eps, device=device) for _ in range(core_len)]
         )
         self.ffn_ctrls = nn.ModuleList(
-            [
-                CrossPassController(hidden_size, rank=loop_config.controller_rank, eps=eps, device=device)
-                for _ in range(core_len)
-            ]
+            [CrossPassController(hidden_size, rank=loop_config.controller_rank, eps=eps, device=device) for _ in range(core_len)]
         )
 
         self._extra_cache_config = _build_extra_cache_config(self.config, loop_config) if num_extra_passes > 0 else None
 
-    # --- Delegation so Lfm3VlModel / Lfm3ForCausalLM / PreTrainedModel helpers keep working ---
+    def reset_loop_parameters(self) -> None:
+        """Restores the step-0 init of every loop module (stock-equivalent outputs)."""
+        for mod in self.modules():
+            if mod is not self and hasattr(mod, "reset_loop_parameters"):
+                mod.reset_loop_parameters()
 
-    @property
-    def _lfm3_mod(self) -> Any:
-        return sys.modules[self._lfm3_mod_name]
+    # --- Delegation so Lfm3VlModel / Lfm3ForCausalLM / PreTrainedModel helpers keep working ---
 
     @property
     def embed_tokens(self) -> nn.Embedding:
@@ -315,19 +329,22 @@ class LoopedLfm3Wrapper(nn.Module):
         core_len = self.loop_config.core_end - self.loop_config.core_start
         return self.config.num_hidden_layers + (pass_idx - 1) * core_len + (layer_idx - self.loop_config.core_start)
 
-    def _maybe_extend_cache(self, past_key_values: Cache | None) -> None:
+    def _maybe_extend_cache(self, cache: Cache | None) -> None:
+        """Appends cache slots for passes p >= 1 after the stock layers' slots (once per cache object)."""
         if (
-            past_key_values is None
-            or self.active_num_passes <= 1
+            cache is None
             or self._extra_cache_config is None
-            or getattr(past_key_values, "_looped_extended", False)
+            or getattr(cache, "_looped_extended", False)
         ):
             return
-        if len(past_key_values.layers) == 0:
-            past_key_values.layers.extend(DynamicCache(config=self.config).layers)
-        extra_cache = DynamicCache(config=self._extra_cache_config)
-        past_key_values.layers.extend(extra_cache.layers)
-        past_key_values._looped_extended = True
+        if len(cache.layers) == 0:
+            cache.layers.extend(DynamicCache(config=self.config).layers)
+        if len(cache.layers) != self.config.num_hidden_layers:
+            raise ValueError(
+                f"Expected a cache with {self.config.num_hidden_layers} layers before looping, got {len(cache.layers)}"
+            )
+        cache.layers.extend(DynamicCache(config=self._extra_cache_config).layers)
+        cache._looped_extended = True
 
     def _exec_core_layer(
         self,
@@ -340,13 +357,12 @@ class LoopedLfm3Wrapper(nn.Module):
         attention_mask: torch.Tensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
         position_ids: torch.LongTensor | None,
-        past_key_values: Cache | None,
-        seq_idx: torch.IntTensor | None,
+        cache: Cache | None,
         extra_kwargs: dict[str, Any],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        orig_gc = getattr(decoder_layer, "gradient_checkpointing", False)
+        orig_gc = decoder_layer.gradient_checkpointing
         orig_layer_idx = _set_layer_pass_and_slot(decoder_layer, pass_idx, cache_slot_idx)
-        # Prevent double checkpointing when outer wrapper handles checkpointing
+        # The wrapper does its own checkpointing of core layers; avoid checkpointing twice.
         decoder_layer.gradient_checkpointing = False
         try:
             if M_prev is None:
@@ -355,321 +371,191 @@ class LoopedLfm3Wrapper(nn.Module):
                     position_embeddings=position_embeddings,
                     attention_mask=attention_mask,
                     position_ids=position_ids,
-                    past_key_values=past_key_values,
-                    seq_idx=seq_idx,
+                    cache=cache,
                     **extra_kwargs,
                 )
                 zero = hidden_states.new_zeros((), dtype=torch.float32)
                 return out, zero, zero
 
+            # Mirrors `Lfm3DecoderLayer.forward`, with controllers on the operator and FFN inputs.
             msg = self.readers[local_idx](M_prev)
             residual = hidden_states
             op_in = decoder_layer.operator_norm(hidden_states)
             op_in, f_op, g_op = self.op_ctrls[local_idx](op_in, msg)
-
             if decoder_layer.is_attention_layer:
                 hidden_states, _ = decoder_layer.self_attn(
                     hidden_states=op_in,
                     position_embeddings=position_embeddings,
                     attention_mask=attention_mask,
                     position_ids=position_ids,
-                    past_key_values=past_key_values,
+                    cache=cache,
                     **extra_kwargs,
                 )
             else:
                 hidden_states = decoder_layer.conv(
                     hidden_states=op_in,
-                    past_key_values=past_key_values,
+                    cache=cache,
                     attention_mask=attention_mask,
-                    seq_idx=seq_idx,
+                    **extra_kwargs,
                 )
+            hidden_states = decoder_layer.post_operator_norm(hidden_states)
+            hidden_states = residual + hidden_states
 
-            if decoder_layer.use_sandwich_norm:
-                hidden_states = decoder_layer.post_operator_norm(hidden_states)
-            hidden_states = hidden_states + residual
-
+            residual = hidden_states
             ffn_in = decoder_layer.ffn_norm(hidden_states)
             ffn_in, f_ffn, g_ffn = self.ffn_ctrls[local_idx](ffn_in, msg)
-            ffn_out = decoder_layer.feed_forward(ffn_in)
-            if decoder_layer.use_sandwich_norm:
-                ffn_out = decoder_layer.post_ffn_norm(ffn_out)
-            hidden_states = hidden_states + ffn_out
+            ffn_out = decoder_layer.post_ffn_norm(decoder_layer.feed_forward(ffn_in))
+            hidden_states = residual + ffn_out
 
             return hidden_states, 0.5 * (f_op + f_ffn), 0.5 * (g_op + g_ffn)
         finally:
             decoder_layer.gradient_checkpointing = orig_gc
             _restore_layer_pass_and_slot(decoder_layer, orig_layer_idx)
 
-    def _run_core_layer(
-        self,
-        decoder_layer: nn.Module,
-        local_idx: int,
-        pass_idx: int,
-        cache_slot_idx: int,
-        hidden_states: torch.Tensor,
-        M_prev: torch.Tensor | None,
-        attention_mask: torch.Tensor | None,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
-        position_ids: torch.LongTensor | None,
-        past_key_values: Cache | None,
-        seq_idx: torch.IntTensor | None,
-        extra_kwargs: dict[str, Any],
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _run_core_layer(self, decoder_layer: nn.Module, hidden_states: torch.Tensor, M_prev: torch.Tensor | None, **kw: Any):
         use_ckpt = (
             self.training
             and torch.is_grad_enabled()
-            and (self.gradient_checkpointing or getattr(decoder_layer, "gradient_checkpointing", False))
+            and (self.gradient_checkpointing or decoder_layer.gradient_checkpointing)
         )
         if not use_ckpt:
-            return self._exec_core_layer(
-                decoder_layer,
-                local_idx,
-                pass_idx,
-                cache_slot_idx,
-                hidden_states,
-                M_prev,
-                attention_mask,
-                position_embeddings,
-                position_ids,
-                past_key_values,
-                seq_idx,
-                extra_kwargs,
-            )
+            return self._exec_core_layer(decoder_layer, hidden_states=hidden_states, M_prev=M_prev, **kw)
 
-        def _ckpt_fn(_h: torch.Tensor, _m: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            return self._exec_core_layer(
-                decoder_layer,
-                local_idx,
-                pass_idx,
-                cache_slot_idx,
-                _h,
-                _m,
-                attention_mask,
-                position_embeddings,
-                position_ids,
-                past_key_values,
-                seq_idx,
-                extra_kwargs,
-            )
+        def _ckpt_fn(_h: torch.Tensor, _m: torch.Tensor | None):
+            return self._exec_core_layer(decoder_layer, hidden_states=_h, M_prev=_m, **kw)
 
         return torch_checkpoint(_ckpt_fn, hidden_states, M_prev, use_reentrant=False)
 
-    def _run_coda_and_norm(
+    def _run_layers(
         self,
         hidden_states: torch.Tensor,
+        start: int,
+        end: int,
         causal_mask_mapping: dict[str, Any],
         position_embeddings: dict[str, tuple[torch.Tensor, torch.Tensor]],
         position_ids: torch.LongTensor,
-        past_key_values: Cache | None,
-        seq_idx: torch.IntTensor | None,
+        cache: Cache | None,
         extra_kwargs: dict[str, Any],
     ) -> torch.Tensor:
-        for i in range(self.loop_config.core_end, self.config.num_hidden_layers):
+        for i in range(start, end):
             layer_type = self.config.layer_types[i]
             hidden_states = self.lm.layers[i](
                 hidden_states,
                 attention_mask=causal_mask_mapping[layer_type],
                 position_embeddings=position_embeddings.get(layer_type),
                 position_ids=position_ids,
-                past_key_values=past_key_values,
-                seq_idx=seq_idx,
+                cache=cache,
                 **extra_kwargs,
             )
-        return self.lm.embedding_norm(hidden_states)
+        return hidden_states
 
     def _prepare_inputs_and_masks(
         self,
         input_ids: torch.LongTensor | None,
-        attention_mask: torch.Tensor | None,
+        attention_mask: torch.Tensor | dict | None,
         position_ids: torch.LongTensor | None,
-        past_key_values: Cache | None,
+        cache: Cache | None,
         inputs_embeds: torch.FloatTensor | None,
         use_cache: bool | None,
-        kwargs: dict[str, Any],
-    ) -> tuple[
-        torch.FloatTensor,
-        Cache | None,
-        dict[str, Any],
-        torch.LongTensor,
-        dict[str, tuple[torch.Tensor, torch.Tensor]],
-        torch.IntTensor | None,
-    ]:
-        lfm3_mod = self._lfm3_mod
+    ):
+        """Mirrors the preamble of the native `Lfm3Model.forward`, extending the cache for the extra passes."""
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
-        if kwargs.pop("seq_idx", None) is not None and position_ids is None:
-            raise ValueError("Pass packed documents as `position_ids` restarting at 0; LFM3 does not read `seq_idx`")
-
         if inputs_embeds is None:
             inputs_embeds = self.lm.embed_tokens(input_ids)
 
         if use_cache is None:
             use_cache = bool(getattr(self.config, "use_cache", True))
-        if self.training and (
-            self.gradient_checkpointing or any(getattr(l, "gradient_checkpointing", False) for l in self.lm.layers)
+        if self.training and torch.is_grad_enabled() and (
+            self.gradient_checkpointing or any(l.gradient_checkpointing for l in self.lm.layers)
         ):
             use_cache = False
+            cache = None
 
-        if use_cache and past_key_values is None:
-            past_key_values = DynamicCache(config=self.config)
+        if use_cache and cache is None:
+            cache = DynamicCache(config=self.config)
+        if cache is not None and self.active_num_passes > 1:
+            self._maybe_extend_cache(cache)
 
-        if past_key_values is not None:
-            self._maybe_extend_cache(past_key_values)
-
-        filled = past_key_values is not None and (
-            past_key_values.get_seq_length() > 0
-            if any(t != "conv" for t in self.config.layer_types)
-            else past_key_values.has_previous_state()
-        )
-        packed_cache = getattr(past_key_values, "lfm3_packed", None)
-        if isinstance(packed_cache, torch.Tensor) or packed_cache:
-            packed_message = (
-                "A cache filled by a packed-document forward cannot be continued: its attention spans the documents"
-            )
-            packed_cache = packed_cache & filled if isinstance(packed_cache, torch.Tensor) else filled
-            if isinstance(packed_cache, torch.Tensor):
-                lfm3_mod.torch_compilable_check(~packed_cache, packed_message)
-                if not lfm3_mod.is_tracing(packed_cache):
-                    past_key_values.lfm3_packed = bool(packed_cache)
-            elif packed_cache:
-                raise ValueError(packed_message)
-            else:
-                past_key_values.lfm3_packed = False
-
-        explicit_positions = position_ids is not None and inputs_embeds.shape[1] > 1
-        if (
-            explicit_positions
-            and isinstance(attention_mask, torch.Tensor)
-            and attention_mask.ndim == 2
-            and not lfm3_mod.is_tracing(position_ids)
-            and bool(attention_mask.all())
-        ):
-            attention_mask = None
-
-        seq_idx = None
         if position_ids is None:
-            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
-        elif explicit_positions and not isinstance(attention_mask, dict):
-            if isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2:
-                if not lfm3_mod.is_tracing(position_ids):
-                    lfm3_mod.torch_compilable_check(
-                        ~lfm3_mod.packed_under_padding(position_ids, attention_mask, filled),
-                        "Packed documents (`position_ids` restarting) cannot be combined with an attention mask.",
-                    )
-            else:
-                restarts = torch.diff(position_ids, prepend=position_ids[:, :1] - 1, dim=-1) != 1
-                document_ids = restarts.cumsum(-1)
-                if lfm3_mod.is_tracing(position_ids) or bool((document_ids[..., -1] > 0).any()):
-                    seq_idx = document_ids.to(torch.int32)
-                if filled:
-                    lfm3_mod.torch_compilable_check(
-                        (~restarts[:, 1:]).all() & (position_ids[:, 0] != 0).all(),
-                        "Packed documents must be prefilled in one forward; the cache already holds tokens",
-                    )
-                    seq_idx = None
-                if attention_mask is None:
-                    packed = (document_ids[..., -1] > 0).any()
-                else:
-                    steps = torch.diff(position_ids, dim=-1)
-                    packed = ((steps != 1) & ~((steps == 0) & (position_ids[:, :-1] == 0))).any()
-                if past_key_values is not None:
-                    past_key_values.lfm3_packed = packed if lfm3_mod.is_tracing(position_ids) else bool(packed)
 
         if not isinstance(causal_mask_mapping := attention_mask, dict):
             mask_kwargs = {
                 "config": self.config,
                 "inputs_embeds": inputs_embeds,
                 "attention_mask": attention_mask,
-                "past_key_values": past_key_values,
+                "cache": cache,
                 "position_ids": position_ids,
             }
-            layer_types = self.config.layer_types
-            if seq_idx is not None and past_key_values is not None:
-                attention_layer = next((i for i, t in enumerate(layer_types) if t != "conv"), None)
-                if attention_layer is not None and past_key_values.get_seq_length(attention_layer) == 0:
-                    if past_key_values.is_compileable:
-                        lfm3_mod.torch_compilable_check(
-                            ~packed,
-                            "Packed documents cannot be prefilled into a static cache.",
-                        )
-                    else:
-                        mask_kwargs["past_key_values"] = None
-            causal_mask_mapping = lfm3_mod.create_masks_by_layer_type(**mask_kwargs)
+            mask_fns = {
+                "full_attention": create_causal_mask,
+                "sliding_attention": create_sliding_window_causal_mask,
+                "conv": create_recurrent_attention_mask,
+            }
+            causal_mask_mapping = {t: mask_fns[t](**mask_kwargs) for t in set(self.config.layer_types)}
 
         position_embeddings = {
             layer_type: self.lm.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type=layer_type)
             for layer_type in self.lm.rotary_emb.layer_types
         }
-        return inputs_embeds, past_key_values, causal_mask_mapping, position_ids, position_embeddings, seq_idx
+        return inputs_embeds, cache, causal_mask_mapping, position_ids, position_embeddings
 
     def _forward_impl(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         use_cache: bool | None = None,
         return_pass0: bool = False,
         **kwargs: Any,
     ) -> tuple[BaseModelOutputWithPast, torch.Tensor | None, dict[str, float]]:
-        # Strip non-layer kwargs such as output_attentions/output_hidden_states safely if unused
-        extra_kwargs = dict(kwargs)
-        inputs_embeds, past_key_values, causal_mask_mapping, position_ids, position_embeddings, seq_idx = (
-            self._prepare_inputs_and_masks(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                past_key_values=past_key_values,
-                inputs_embeds=inputs_embeds,
-                use_cache=use_cache,
-                kwargs=extra_kwargs,
-            )
+        if cache is None:
+            cache = kwargs.pop("past_key_values", None)
+        else:
+            kwargs.pop("past_key_values", None)
+        extra_kwargs = {k: v for k, v in kwargs.items() if k not in _DROP_KWARGS}
+        inputs_embeds, cache, causal_mask_mapping, position_ids, position_embeddings = self._prepare_inputs_and_masks(
+            input_ids, attention_mask, position_ids, cache, inputs_embeds, use_cache
+        )
+        shared = dict(
+            causal_mask_mapping=causal_mask_mapping,
+            position_embeddings=position_embeddings,
+            position_ids=position_ids,
+            extra_kwargs=extra_kwargs,
         )
 
-        # 1. Prelude (layers 0 .. core_start - 1)
-        hidden_states = inputs_embeds
-        for i in range(0, self.loop_config.core_start):
-            layer_type = self.config.layer_types[i]
-            hidden_states = self.lm.layers[i](
-                hidden_states,
-                attention_mask=causal_mask_mapping[layer_type],
-                position_embeddings=position_embeddings.get(layer_type),
-                position_ids=position_ids,
-                past_key_values=past_key_values,
-                seq_idx=seq_idx,
-                **extra_kwargs,
-            )
-        h_prelude = hidden_states
+        # 1. Prelude (layers 0 .. core_start - 1), run once
+        h_prelude = self._run_layers(inputs_embeds, 0, self.loop_config.core_start, cache=cache, **shared)
 
-        # 2. Looped Core (layers core_start .. core_end - 1)
+        # 2. Looped core (layers core_start .. core_end - 1). Every pass starts from the prelude output; pass p >= 1
+        #    reads pass p-1's checkpoint states through the gated cross-pass message.
         ckpt_set = set(self.loop_config.checkpoint_layers)
         M_prev: torch.Tensor | None = None
         h_core_pass0: torch.Tensor | None = None
         f_vals: list[torch.Tensor] = []
         g_vals: list[torch.Tensor] = []
-
+        h = h_prelude
         for pass_idx in range(self.active_num_passes):
             h = h_prelude
             checkpoints: list[torch.Tensor] = []
             for i in range(self.loop_config.core_start, self.loop_config.core_end):
-                local_idx = i - self.loop_config.core_start
                 layer_type = self.config.layer_types[i]
-                slot_idx = self._cache_slot_for(i, pass_idx)
                 h, f_mean, g_mean = self._run_core_layer(
-                    decoder_layer=self.lm.layers[i],
-                    local_idx=local_idx,
-                    pass_idx=pass_idx,
-                    cache_slot_idx=slot_idx,
+                    self.lm.layers[i],
                     hidden_states=h,
                     M_prev=M_prev,
+                    local_idx=i - self.loop_config.core_start,
+                    pass_idx=pass_idx,
+                    cache_slot_idx=self._cache_slot_for(i, pass_idx),
                     attention_mask=causal_mask_mapping[layer_type],
                     position_embeddings=position_embeddings.get(layer_type),
                     position_ids=position_ids,
-                    past_key_values=past_key_values,
-                    seq_idx=seq_idx,
+                    cache=cache,
                     extra_kwargs=extra_kwargs,
                 )
                 if pass_idx > 0:
@@ -677,20 +563,14 @@ class LoopedLfm3Wrapper(nn.Module):
                     g_vals.append(g_mean)
                 if i in ckpt_set:
                     checkpoints.append(h)
-
             if pass_idx == 0:
                 h_core_pass0 = h
             M_prev = torch.stack(checkpoints, dim=2) if checkpoints else None
 
-        # 3. Coda + Final Norm
-        final_hidden = self._run_coda_and_norm(
-            h,
-            causal_mask_mapping=causal_mask_mapping,
-            position_embeddings=position_embeddings,
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-            seq_idx=seq_idx,
-            extra_kwargs=extra_kwargs,
+        # 3. Coda + final norm
+        num_layers = self.config.num_hidden_layers
+        final_hidden = self.lm.embedding_norm(
+            self._run_layers(h, self.loop_config.core_end, num_layers, cache=cache, **shared)
         )
 
         pass0_final: torch.Tensor | None = None
@@ -698,22 +578,14 @@ class LoopedLfm3Wrapper(nn.Module):
             if self.active_num_passes == 1:
                 pass0_final = final_hidden
             else:
-                pass0_final = self._run_coda_and_norm(
-                    h_core_pass0,
-                    causal_mask_mapping=causal_mask_mapping,
-                    position_embeddings=position_embeddings,
-                    position_ids=position_ids,
-                    past_key_values=None,
-                    seq_idx=seq_idx,
-                    extra_kwargs=extra_kwargs,
+                pass0_final = self.lm.embedding_norm(
+                    self._run_layers(h_core_pass0, self.loop_config.core_end, num_layers, cache=None, **shared)
                 )
 
         with torch.no_grad():
             if h_core_pass0 is not None and self.active_num_passes > 1:
-                rel_shift = (
-                    (h.detach().float() - h_core_pass0.detach().float()).norm()
-                    / (h_core_pass0.detach().float().norm() + 1e-6)
-                ).item()
+                h0 = h_core_pass0.detach().float()
+                rel_shift = ((h.detach().float() - h0).norm() / (h0.norm() + 1e-6)).item()
             else:
                 rel_shift = 0.0
             stats = {
@@ -722,18 +594,14 @@ class LoopedLfm3Wrapper(nn.Module):
                 "rel_h_shift": rel_shift,
             }
 
-        out = BaseModelOutputWithPast(
-            last_hidden_state=final_hidden,
-            past_key_values=past_key_values,
-        )
-        return out, pass0_final, stats
+        return BaseModelOutputWithPast(last_hidden_state=final_hidden, cache=cache), pass0_final, stats
 
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         use_cache: bool | None = None,
         **kwargs: Any,
@@ -742,7 +610,7 @@ class LoopedLfm3Wrapper(nn.Module):
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             return_pass0=False,
@@ -758,12 +626,12 @@ class LoopedLfm3Wrapper(nn.Module):
         inputs_embeds: torch.FloatTensor | None = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
-        """Runs a training forward (use_cache=False), returning (final_hidden, pass0_final_hidden, stats)."""
+        """Runs a training forward (no cache), returning (final_hidden, pass0_final_hidden, stats)."""
         out, pass0_final, stats = self._forward_impl(
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=None,
+            cache=None,
             inputs_embeds=inputs_embeds,
             use_cache=False,
             return_pass0=True,

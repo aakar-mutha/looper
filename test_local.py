@@ -1,8 +1,11 @@
 """Local two-tier verification suite for Looped LFM3-VL-2B.
 
+All tiers use the native `transformers` LFM3 implementation. The checkpoint's `trust_remote_code` files have no
+attention output gate and silently drop the checkpoint's `self_attn.gate_proj` weights, which makes the stock model
+generate degenerate text.
+
 Tier 1 (--tier tiny):
-  Instantiates a tiny 24-layer tri-hybrid LFM3 model in FP32 using the official remote
-  `configuration_lfm3.py` / `modeling_lfm3.py` code and verifies all 5 invariants:
+  Instantiates a tiny 24-layer tri-hybrid LFM3 model in FP32 and verifies all 5 invariants:
     1. Step-0 exact forward equivalence
     2. Step-0 greedy `generate(use_cache=True)` equivalence (batch=1 & left-padded batch=2)
     3. Perturbed-weight cache consistency, left-padding consistency, and pass=1 vs pass=2 divergence
@@ -10,12 +13,19 @@ Tier 1 (--tier tiny):
     5. 20-step local AdamW overfit + save/reload equivalence
 
 Tier 2 (--tier real):
-  Loads the actual 1.92B `LiquidAI/LFM3-VL-2B` checkpoint in BF16 on local CPU/RAM and verifies:
+  Loads the actual 1.92B `LiquidAI/LFM3-VL-2B` checkpoint in BF16 (CPU or GPU) and verifies:
+    0. The stock model generates non-degenerate text (guards against a broken baseline)
     1. Parameter counts and memory footprint
     2. Step-0 forward equivalence on a real chat-templated math prompt
     3. Greedy `generate(use_cache=True)` exact token match + local CPU prefill/decode tok/s
     4. Perturbed-weight 4-token cached decode vs full uncached forward consistency
     5. 1-step gradient-checkpointed backward + `loop_params` AdamW update using `chunked_lm_loss`
+       (FP32 on CPU, where BF16 backward is software-emulated; BF16 on GPU)
+
+Tier 3 (--tier hf):
+  Exports the looped text model with `export_hf.py`, reloads it via `AutoModelForCausalLM` with
+  `trust_remote_code=True`, and checks exact logits vs. the stock model, FP32 loop params, and a train-mode
+  `labels` loss (pass-0 + final-pass mix) that backpropagates.
 """
 
 from __future__ import annotations
@@ -31,7 +41,8 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer
-from transformers.dynamic_module_utils import get_class_from_dynamic_module
+from transformers.models.lfm3.configuration_lfm3 import Lfm3Config
+from transformers.models.lfm3.modeling_lfm3 import Lfm3ForCausalLM
 
 from looped_lfm3 import (
     LoopedLfm3Config,
@@ -45,6 +56,11 @@ from looped_lfm3 import (
 
 
 MODEL_ID = "LiquidAI/LFM3-VL-2B"
+DEVICE = torch.device("cpu")
+
+
+def T(x: torch.Tensor) -> torch.Tensor:
+    return x.to(DEVICE)
 
 
 def get_rss_gb() -> float:
@@ -86,11 +102,11 @@ def measure_cache_diff(model: nn.Module, seq_ids: torch.LongTensor, decode_steps
     with torch.no_grad():
         full_logits = model(input_ids=seq_ids, use_cache=False).logits.float()
         out = model(input_ids=seq_ids[:, :-decode_steps], use_cache=True)
-        cache = out.past_key_values
+        cache = out.cache
         parts = [out.logits]
         for pos in range(seq_ids.shape[1] - decode_steps, seq_ids.shape[1]):
-            step = model(input_ids=seq_ids[:, pos : pos + 1], past_key_values=cache, use_cache=True)
-            cache = step.past_key_values
+            step = model(input_ids=seq_ids[:, pos : pos + 1], cache=cache, use_cache=True)
+            cache = step.cache
             parts.append(step.logits)
         cached_logits = torch.cat(parts, dim=1).float()
         diff = (full_logits - cached_logits).abs()
@@ -105,15 +121,19 @@ def make_left_padded_position_ids(attention_mask: torch.Tensor) -> torch.LongTen
 def perturb_loop_params(wrapper, std: float = 0.05, seed: int = 123) -> None:
     """Perturbs zero-initialized gate/LoRA parameters so pass 2 diverges from pass 1."""
     gen = torch.Generator(device="cpu").manual_seed(seed)
+
+    def fill(p: torch.Tensor) -> None:
+        p.copy_(torch.randn(p.shape, generator=gen, dtype=p.dtype) * std)
+
     with torch.no_grad():
         for ctrl_list in (wrapper.op_ctrls, wrapper.ffn_ctrls):
             for ctrl in ctrl_list:
-                ctrl.forget_weight.weight.normal_(0.0, std, generator=gen)
-                ctrl.gain_weight.weight.normal_(0.0, std, generator=gen)
+                fill(ctrl.forget_weight.weight)
+                fill(ctrl.gain_weight.weight)
         for mod in wrapper.layers.modules():
             if isinstance(mod, PassAwareLoRALinear):
                 for b in mod.lora_B:
-                    b.normal_(0.0, std, generator=gen)
+                    fill(b)
 
 
 def collect_named_grads(params_with_names: list[tuple[str, nn.Parameter]]) -> dict[str, torch.Tensor]:
@@ -131,12 +151,9 @@ def run_tiny_tier() -> None:
     print("\n================ TIER 1: Tiny 24-Layer Tri-Hybrid LFM3 (FP32) ================")
     torch.manual_seed(42)
 
-    vl_cfg = AutoConfig.from_pretrained(MODEL_ID, trust_remote_code=True)
-    real_tcfg = vl_cfg.get_text_config()
-    Lfm3ConfigCls = real_tcfg.__class__
-    Lfm3ForCausalLMCls = get_class_from_dynamic_module("modeling_lfm3.Lfm3ForCausalLM", MODEL_ID)
+    real_tcfg = AutoConfig.from_pretrained(MODEL_ID).get_text_config()
 
-    tiny_cfg = Lfm3ConfigCls(
+    tiny_cfg = Lfm3Config(
         vocab_size=512,
         hidden_size=128,
         intermediate_size=256,
@@ -159,13 +176,13 @@ def run_tiny_tier() -> None:
         dtype="float32",
     )
 
-    stock = Lfm3ForCausalLMCls(tiny_cfg).eval()
+    stock = Lfm3ForCausalLM(tiny_cfg).to(DEVICE).eval()
     loop_model = copy.deepcopy(stock).eval()
     loop_cfg = LoopedLfm3Config(controller_rank=16, lora_rank=4, lora_alpha=8.0)
     wrapper = attach_looped_lfm3(loop_model, loop_cfg)
 
     # --- Assertion 1: Step-0 Forward Equivalence ---
-    input_ids = torch.randint(3, 500, (2, 18))
+    input_ids = T(torch.randint(3, 500, (2, 18)))
     with torch.no_grad():
         logits_stock = stock(input_ids=input_ids, use_cache=False).logits
         logits_looped = loop_model(input_ids=input_ids, use_cache=False).logits
@@ -174,14 +191,14 @@ def run_tiny_tier() -> None:
     assert fwd_diff < 1e-6, f"Step-0 forward diff too high: {fwd_diff}"
 
     # --- Assertion 2: Step-0 Greedy generate() Equivalence (batch=1 & left-padded batch=2) ---
-    prompt_1 = torch.randint(3, 500, (1, 10))
-    prompt_2 = torch.tensor(
+    prompt_1 = T(torch.randint(3, 500, (1, 10)))
+    prompt_2 = T(torch.tensor(
         [
             [0, 0, 0, 11, 22, 33, 44, 55, 66, 77],
             [15, 25, 35, 45, 55, 65, 75, 85, 95, 105],
         ],
         dtype=torch.long,
-    )
+    ))
     mask_2 = (prompt_2 != 0).long()
 
     with torch.no_grad():
@@ -200,7 +217,7 @@ def run_tiny_tier() -> None:
 
     # --- Assertion 3: Perturbed-Weight Cache & Left-Pad Consistency ---
     perturb_loop_params(wrapper, std=0.08, seed=7)
-    seq = torch.randint(3, 500, (1, 22))
+    seq = T(torch.randint(3, 500, (1, 22)))
     with torch.no_grad():
         wrapper.active_num_passes = 1
         logits_p1 = loop_model(seq, use_cache=False).logits
@@ -211,36 +228,36 @@ def run_tiny_tier() -> None:
 
         # Prefill 16 tokens, then decode 6 tokens one by one with cache
         out = loop_model(seq[:, :16], use_cache=True)
-        cache = out.past_key_values
+        cache = out.cache
         cached_logits = [out.logits]
         for t in range(16, 22):
-            step_out = loop_model(seq[:, t : t + 1], past_key_values=cache, use_cache=True)
-            cache = step_out.past_key_values
+            step_out = loop_model(seq[:, t : t + 1], cache=cache, use_cache=True)
+            cache = step_out.cache
             cached_logits.append(step_out.logits)
         logits_p2_cached = torch.cat(cached_logits, dim=1)
         cache_diff = (logits_p2_full - logits_p2_cached).abs().max().item()
         assert cache_diff < 1e-4, f"Perturbed cache vs full forward mismatch: {cache_diff}"
 
         # Left-padded batch=2 vs unpadded batch=1 during perturbed generate/decode
-        pad_seq = torch.cat([torch.zeros((1, 4), dtype=torch.long), seq], dim=1)
-        pad_seq_2 = torch.cat([pad_seq, torch.randint(3, 500, (1, pad_seq.shape[1]))], dim=0)
-        pad_mask_2 = torch.cat(
+        pad_seq = torch.cat([T(torch.zeros((1, 4), dtype=torch.long)), seq], dim=1)
+        pad_seq_2 = torch.cat([pad_seq, T(torch.randint(3, 500, (1, pad_seq.shape[1])))], dim=0)
+        pad_mask_2 = T(torch.cat(
             [
                 torch.cat([torch.zeros((1, 4), dtype=torch.long), torch.ones((1, seq.shape[1]), dtype=torch.long)], dim=1),
                 torch.ones((1, pad_seq.shape[1]), dtype=torch.long),
             ],
             dim=0,
-        )
+        ))
         pos_ids_2 = make_left_padded_position_ids(pad_mask_2)
         prefill_b2 = loop_model(
             pad_seq_2[:, :-2], attention_mask=pad_mask_2[:, :-2], position_ids=pos_ids_2[:, :-2], use_cache=True
         )
-        c2 = prefill_b2.past_key_values
+        c2 = prefill_b2.cache
         s1 = loop_model(
-            pad_seq_2[:, -2:-1], attention_mask=pad_mask_2[:, :-1], position_ids=pos_ids_2[:, -2:-1], past_key_values=c2, use_cache=True
+            pad_seq_2[:, -2:-1], attention_mask=pad_mask_2[:, :-1], position_ids=pos_ids_2[:, -2:-1], cache=c2, use_cache=True
         )
         s2 = loop_model(
-            pad_seq_2[:, -1:], attention_mask=pad_mask_2, position_ids=pos_ids_2[:, -1:], past_key_values=s1.past_key_values, use_cache=True
+            pad_seq_2[:, -1:], attention_mask=pad_mask_2, position_ids=pos_ids_2[:, -1:], cache=s1.cache, use_cache=True
         )
         # Compare row 0's last two decode steps with single-row unpadded logits_p2_full[:, -2:]
         leftpad_diff = (s1.logits[0:1, -1:] - logits_p2_full[:, -2:-1]).abs().max().item()
@@ -261,7 +278,7 @@ def run_tiny_tier() -> None:
     assert not grad_model.lm_head.weight.requires_grad
     assert not grad_wrapper.embed_tokens.weight.requires_grad
 
-    train_ids = torch.randint(3, 500, (2, 24))
+    train_ids = T(torch.randint(3, 500, (2, 24)))
     labels = train_ids.clone()
     labels[:, :6] = -100
 
@@ -424,16 +441,11 @@ def run_tiny_tier() -> None:
 
 
 def run_real_tier() -> None:
-    print("\n================ TIER 2: Real LiquidAI/LFM3-VL-2B (BF16 on Local CPU) ================")
+    print(f"\n================ TIER 2: Real LiquidAI/LFM3-VL-2B (BF16 on {DEVICE.type.upper()}) ================")
     t0 = time.perf_counter()
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, trust_remote_code=True)
-    stock = AutoModelForImageTextToText.from_pretrained(
-        MODEL_ID,
-        dtype=torch.bfloat16,
-        low_cpu_mem_usage=True,
-        trust_remote_code=True,
-    )
-    stock.eval()
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
+    stock = AutoModelForImageTextToText.from_pretrained(MODEL_ID, dtype=torch.bfloat16, trust_remote_code=False)
+    stock.to(DEVICE).eval()
     load_sec = time.perf_counter() - t0
     print(f"Loaded {MODEL_ID} in {load_sec:.1f}s (RSS={get_rss_gb():.2f} GB)")
 
@@ -454,8 +466,8 @@ def run_real_tier() -> None:
         return_dict=True,
         return_tensors="pt",
     )
-    input_ids = prompt_inputs["input_ids"]
-    attention_mask = prompt_inputs["attention_mask"]
+    input_ids = T(prompt_inputs["input_ids"])
+    attention_mask = T(prompt_inputs["attention_mask"])
     print(f"Prompt tokens: {input_ids.shape[1]}")
 
     # --- 1. Stock Baseline Forward + Generate + BF16 Cache Baseline ---
@@ -471,6 +483,10 @@ def run_real_tier() -> None:
             use_cache=True,
         )
         stock_gen_sec = time.perf_counter() - t_gen_s
+    stock_new = stock_gen[0, input_ids.shape[1] :]
+    stock_text = tokenizer.decode(stock_new, skip_special_tokens=False)
+    print(f"[Real-0] Stock sample (24 tok): {stock_text!r}")
+    assert len(set(stock_new.tolist())) >= 8, f"Stock model output looks degenerate (broken baseline?): {stock_text!r}"
     ext_ids = torch.cat([input_ids, stock_gen[:, input_ids.shape[1] : input_ids.shape[1] + 4]], dim=1)
     stock_cache_max, stock_cache_mean = measure_cache_diff(stock, ext_ids, decode_steps=4)
     print(f"[Real-1] Stock BF16 4-token cache noise baseline: max_abs={stock_cache_max:.3e}, mean_abs={stock_cache_mean:.3e}")
@@ -586,17 +602,91 @@ def run_real_tier() -> None:
         f"base={non_zero_base_grads}/{len(base_params)}, peak RSS={get_rss_gb():.2f} GB"
     )
     print("TIER 2 ALL PASSED.\n")
+    del stock, wrapper, opt_loop
+    gc.collect()
+    if DEVICE.type == "cuda":
+        torch.cuda.empty_cache()
+
+
+def run_hf_tier() -> None:
+    print(f"\n================ TIER 3: Hugging Face export round trip ({DEVICE.type.upper()}) ================")
+    from export_hf import REMOTE_CODE_FILES, build_looped_from_stock
+
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
+    prompt = tokenizer.apply_chat_template(
+        [{"role": "user", "content": "What is 17 * 24? Answer briefly."}],
+        add_generation_prompt=True,
+        tokenize=True,
+        return_dict=True,
+        return_tensors="pt",
+    )
+    ids = T(prompt["input_ids"])
+
+    stock = AutoModelForImageTextToText.from_pretrained(MODEL_ID, dtype=torch.bfloat16, trust_remote_code=False)
+    stock.to(DEVICE).eval()
+    with torch.no_grad():
+        stock_logits = stock(input_ids=ids, use_cache=False).logits.float()
+        stock_gen = stock.generate(input_ids=ids, max_new_tokens=12, do_sample=False)
+    del stock
+    gc.collect()
+
+    exported = build_looped_from_stock(MODEL_ID)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        exported.save_pretrained(tmpdir)
+        tokenizer.save_pretrained(tmpdir)
+        here = Path(__file__).resolve().parent
+        for name in REMOTE_CODE_FILES:
+            (Path(tmpdir) / name).write_bytes((here / name).read_bytes())
+        del exported
+        gc.collect()
+
+        model = AutoModelForCausalLM.from_pretrained(tmpdir, dtype=torch.bfloat16, trust_remote_code=True)
+        model.to(DEVICE).eval()
+    print(f"Reloaded {type(model).__name__} from {type(model).__module__}")
+
+    loop_dtypes = {p.dtype for n, p in model.named_parameters() if any(t in n for t in ("readers", "ctrls", "lora_"))}
+    assert loop_dtypes == {torch.float32}, f"Loop params not FP32 after reload: {loop_dtypes}"
+    assert model.lm_head.weight.data_ptr() == model.model.lm.embed_tokens.weight.data_ptr(), "lm_head not tied"
+
+    with torch.no_grad():
+        logits = model(input_ids=ids, use_cache=False).logits.float()
+        gen = model.generate(input_ids=ids, max_new_tokens=12, do_sample=False)
+    diff = (logits - stock_logits).abs().max().item()
+    print(f"[HF-1] Reloaded export vs stock: logits max_abs_diff={diff:.3e}, greedy match={torch.equal(gen, stock_gen)}")
+    assert diff == 0.0, f"Exported model does not reproduce stock logits: {diff}"
+    assert torch.equal(gen, stock_gen), "Exported model greedy generate differs from stock"
+
+    if DEVICE.type == "cpu":
+        model.float()  # BF16 backward is software-emulated on CPU
+    model.train()
+    labels = ids.clone()
+    labels[:, : ids.shape[1] // 2] = -100
+    out = model(input_ids=ids, labels=labels)
+    out.loss.backward()
+    stats = model._last_loop_stats
+    gain_grad = model.model.op_ctrls[0].gain_weight.weight.grad
+    assert torch.isfinite(out.loss) and gain_grad is not None and gain_grad.abs().max().item() > 0
+    print(
+        f"[HF-2] Train-mode labels loss={out.loss.item():.4f} "
+        f"(pass0={stats['loss_pass0']:.4f}, final={stats['loss_final']:.4f}); loop grads flow."
+    )
+    print("TIER 3 ALL PASSED.\n")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Local two-tier verification for Looped LFM3-VL-2B")
-    parser.add_argument("--tier", choices=("tiny", "real", "all"), default="all")
+    parser.add_argument("--tier", choices=("tiny", "real", "hf", "all"), default="all")
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
+    global DEVICE
+    DEVICE = torch.device(args.device)
 
     if args.tier in ("tiny", "all"):
         run_tiny_tier()
     if args.tier in ("real", "all"):
         run_real_tier()
+    if args.tier in ("hf", "all"):
+        run_hf_tier()
 
 
 if __name__ == "__main__":
