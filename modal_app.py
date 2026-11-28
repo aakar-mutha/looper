@@ -31,7 +31,7 @@ hf_cache = modal.Volume.from_name("looper-hf-cache", create_if_missing=True)
 app = modal.App("looper-verify", image=image)
 
 
-@app.function(gpu="L4", timeout=60 * 60, volumes={"/root/.cache/huggingface": hf_cache})
+@app.function(gpu=["L4", "A10G", "L40S"], timeout=60 * 60, volumes={"/root/.cache/huggingface": hf_cache})
 def verify(tier: str = "all") -> int:
     proc = subprocess.run(
         ["python", "-u", "test_local.py", "--tier", tier, "--device", "cuda"],
